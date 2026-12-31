@@ -1,0 +1,252 @@
+namespace aortix_async
+
+/// A handler by hand, as `cardio-await` would write it: it waits, then answers with its text, or fails without one.
+linear struct Nap { nap: cardio.Sleep, text: str }
+
+fn step_nap<S: std.Storable + ?Discard, R: std.Storable>(move n: Nap, mut cx: cardio.Cx<S, R>) -> cardio.Step<Nap, Result<aortix.Res, aortix.HttpError>> needs { std.sys.Clock } {
+    let Nap { nap, text } = move n
+    match move cardio.sleep_step(move nap, mut cx) {
+        .Wait(nap) => .Wait(Nap { nap: move nap, text })
+        .Done(_) => .Done(if text.is_empty() { .Err(.Custom { status: 502, msg: "no text" }) } else { .Ok(aortix.text(text)) })
+    }
+}
+
+fn cancel_nap<S: std.Storable + ?Discard, R: std.Storable>(move n: Nap, mut cx: cardio.Cx<S, R>) {
+    let Nap { nap, .. } = move n
+    cardio.sleep_cancel(move nap, mut cx)
+}
+
+fn start_nap(tag: u64, ctx: aortix.HostCtx) -> Option<Nap> {
+    match tag {
+        1 => .Some(Nap { nap: cardio.sleep(std.time.millis(ctx.param_u64("ms")?.to_i64())), text: "slow" })
+        2 => .Some(Nap { nap: cardio.sleep(std.time.millis(1)), text: ctx.body_str() })
+        _ => .None
+    }
+}
+
+layer TestApp(config: aortix.AppConfig): aortix.AppFactory {
+    fn build() -> aortix.App<()> {
+        aortix.App.new()
+            .with_config(config.clone())
+            .static_text("/", "hello")
+            .get("/hi/:name") { ctx => aortix.text("hi ${ctx.param_or("name", "")}") }
+            .get("/big") { _ => aortix.text("x".repeat(3_000_000)) }
+            .get("/count") { _ => aortix.stream("text/plain") { mut s, mut out =>
+                s.step += 1
+                if s.step % 2 == 0 { out.push_u64(s.step) }
+                s.step < 40
+            } }
+            .get("/events") { _ => aortix.sse_subscribe("news") }
+            .get("/ws") { _ => aortix.ws_upgrade(1) }
+            .host_get("/slow/:ms", 1)
+            .host_post("/text", 2)
+            .host_get("/sync", 3)
+            .group("/limited") { move g => g
+                .with_rate_limit(aortix.RateLimitConfig { requests: 2, window_sec: 600, burst: 2 })
+                .before { mut ctx => if ctx.query("no") is .Some { .Respond { res: aortix.status_text(403, "no") } } else { .Next } }
+                .after { _ctx, mut res => res.add_header("X-After", "yes") }
+                .host_get("/slow/:ms", 1)
+            }
+            .on_error { _ctx, e => aortix.status_text(e.status_code(), "error: ${e.message()}") }
+    }
+}
+
+layer TestHost: aortix.HostHandler {
+    fn handle(_tag: u64, _ctx: aortix.HostCtx) -> aortix.Res fails { aortix.HttpError } { aortix.text("sync") }
+}
+
+/// Serves the app on two workers while `client` runs with its port, then stops and waits until it has.
+@inline
+fn with_server(config: aortix.AppConfig, client: (u16, Hub) -> Result<(), std.sys.IoError> from {}) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { aortix.AccessLogger.None, TestHost, TestApp(config) } {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let found = try std.sys.Net.local_port(fd)
+        let raw = std.os.into_raw(move fd)
+        let port = found?
+        let hub = new_hub(config)
+        let served: Result<(), std.sys.IoError> = .Ok(())
+        let asked: Result<(), std.sys.IoError> = .Ok(())
+        scope {
+            let server = fork { try serve_on(std.os.from_raw(raw), 2, hub, .None, start_nap, { move h, mut cx => step_nap(move h, mut cx) }, { move h, mut cx => cancel_nap(move h, mut cx) }) }
+            asked = client(port, hub)
+            hub.stop.store(true, .Release)
+            served = server.join_ok()
+        }
+        drop_hub(move hub)
+        asked?
+        served?
+    }
+}
+
+fn dial(port: u16) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+}
+
+fn get(path: str) -> str { "GET $path HTTP/1.1\r\nHost: x\r\n\r\n" }
+
+/// A last request.
+fn last(path: str) -> str { "GET $path HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" }
+
+fn post(body: str) -> str { "POST /text HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body" }
+
+/// Reads until `end` came, or the server closed.
+fn read_to(fd: std.os.Fd, end: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        if !end.is_empty() && text.ends_with(end) { return text }
+        if std.sys.Net.recv(fd, mut got)? == 0 { return std.text.from_utf8_lossy(got.view_of()) }
+    }
+}
+
+/// Sends `text` on a new connection and reads until the server closes it.
+fn talk(port: u16, text: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = dial(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, text)?
+    read_to(fd, "")?
+}
+
+test "async: routes that wait and routes that do not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_server(aortix.AppConfig {}) { port, _hub => try {
+            assert talk(port, last("/"))?.ends_with("\r\n\r\nhello")
+            assert talk(port, last("/hi/bo"))?.ends_with("\r\n\r\nhi bo")
+            assert talk(port, last("/sync"))?.ends_with("\r\n\r\nsync")
+            assert talk(port, last("/slow/5"))?.ends_with("\r\n\r\nslow")
+            assert talk(port, post("body"))?.ends_with("\r\n\r\nbody")
+            let head = talk(port, "HEAD /slow/5 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+            assert head.contains("Content-Length: 4\r\n") && head.ends_with("\r\n\r\n")
+            // `on_error` sees what an async handler fails with.
+            let failed = talk(port, post(""))?
+            assert failed.starts_with("HTTP/1.1 502 ") && failed.ends_with("error: no text")
+            assert talk(port, last("/nope"))?.starts_with("HTTP/1.1 404 ")
+            let big = talk(port, last("/big"))?
+            assert big.contains("Content-Length: 3000000\r\n") && big.len() > 3_000_000
+        } }?
+    }
+}
+
+test "async: hooks and rate limits hold for a route that waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_server(aortix.AppConfig {}) { port, _hub => try {
+            let got = talk(port, "${get("/limited/slow/30")}${get("/limited/slow/1?no=1")}${last("/limited/slow/1")}")?
+            let parts = got.split("HTTP/1.1 ")
+            assert parts.len() == 4
+            assert parts[1].starts_with("200 ") && parts[1].contains("X-After: yes") && parts[1].contains("RateLimit-Remaining: 1")
+            assert parts[2].starts_with("403 ") && parts[2].contains("RateLimit-Remaining: 0")
+            assert parts[3].starts_with("429 ")
+            // The limit of one request does not end up on another that overtakes it.
+            let slow = dial(port)?
+            defer std.sys.Net.close_quiet(move slow)
+            std.sys.Net.send(slow, last("/limited/slow/100"))?
+            for _ in 0..4 { assert !talk(port, last("/hi/bo"))?.contains("RateLimit") }
+            assert read_to(slow, "")?.contains("RateLimit-Remaining: 1")
+        } }?
+    }
+}
+
+test "async: pipelined requests are answered in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_server(aortix.AppConfig {}) { port, _hub => try {
+            let got = talk(port, "${"${get("/slow/2")}${get("/")}${get("/count")}".repeat(20)}${last("/nope")}")?
+            let parts = got.split("HTTP/1.1 ")
+            assert parts.len() == 62 && parts[61].starts_with("404 ")
+            for i in 1..61 { assert parts[i].contains(match i % 3 { 1 => "\r\n\r\nslow", 2 => "\r\n\r\nhello", _ => "\r\n\r\n1\r\n2\r\n" }) }
+        } }?
+    }
+}
+
+test "async: a response that is ready does not wait for the next one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_server(aortix.AppConfig {}) { port, _hub => try {
+            let fd = dial(port)?
+            defer std.sys.Net.close_quiet(move fd)
+            let from = std.sys.Clock.now()
+            std.sys.Net.send(fd, "${get("/")}${get("/slow/60000")}")?
+            assert read_to(fd, "hello")?.ends_with("hello")
+            assert std.sys.Clock.now() - from < 10_000_000_000
+            std.sys.Net.shutdown_write(fd)?
+        } }?
+    }
+}
+
+test "async: streams, and what is not served" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_server(aortix.AppConfig {}) { port, _hub => try {
+            let got = talk(port, last("/count"))?
+            assert got.contains("Transfer-Encoding: chunked") && got.contains("\r\n1\r\n8\r\n2\r\n10\r\n") && got.ends_with("2\r\n40\r\n0\r\n\r\n")
+            assert talk(port, get("/events"))?.starts_with("HTTP/1.1 503 ")
+            let upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            assert talk(port, "GET /ws HTTP/1.1\r\nHost: x\r\n$upgrade\r\n")?.starts_with("HTTP/1.1 503 ")
+        } }?
+    }
+}
+
+test "async: requests that break the rules" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_server(aortix.AppConfig { header_timeout_sec: 1, max_body_bytes: 10, max_read_buf: 8202, ..aortix.AppConfig {} }) { port, _hub => try {
+            assert talk(port, "GET / HTTP/1.1\r\nHost : x\r\n\r\n")?.starts_with("HTTP/1.1 400 ")
+            assert talk(port, "GET / HTTP/1.1\r\nHost: x\r\nA: ${"a".repeat(9000)}")?.starts_with("HTTP/1.1 431 ")
+            assert talk(port, post("more than ten"))?.starts_with("HTTP/1.1 413 ")
+            assert talk(port, "GET / HT")?.starts_with("HTTP/1.1 408 ")
+        } }?
+    }
+}
+
+test "async: 400 waiting requests on two workers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_server(aortix.AppConfig {}) { port, _hub => try {
+            let from = std.sys.Clock.now()
+            let fds = Vec.new_linear<std.os.Fd>()
+            defer Vec.drain_with(move fds) { move fd => std.sys.Net.close_quiet(move fd) }
+            for _ in 0..400 {
+                fds.push_linear(dial(port)?)
+                std.sys.Net.send(fds[fds.len_linear() - 1], last("/slow/300"))?
+            }
+            for fd in fds.view_linear() { assert read_to(fd, "")?.ends_with("slow") }
+            // One after another they would take 60 seconds on two workers.
+            assert std.sys.Clock.now() - from < 10_000_000_000
+        } }?
+    }
+}
+
+test "async: a stop lets requests finish, up to the limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_server(aortix.AppConfig {}) { port, hub => try {
+            // A connection without a request does not hold up the stop.
+            let idle = dial(port)?
+            defer std.sys.Net.close_quiet(move idle)
+            let fd = dial(port)?
+            defer std.sys.Net.close_quiet(move fd)
+            // Both come at once, so the second runs by the time the first is answered.
+            std.sys.Net.send(fd, "${get("/")}${get("/slow/300")}")?
+            assert read_to(fd, "hello")?.ends_with("hello")
+            hub.stop.store(true, .Release)
+            assert read_to(fd, "slow")?.ends_with("slow")
+        } }?
+        let from = std.sys.Clock.now()
+        with_server(aortix.AppConfig { shutdown_timeout_sec: 1, ..aortix.AppConfig {} }) { port, _hub => try {
+            let fd = dial(port)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, "${get("/")}${get("/slow/60000")}")?
+            assert read_to(fd, "hello")?.ends_with("hello")
+        } }?
+        assert std.sys.Clock.now() - from < 10_000_000_000
+    }
+}
+
+test "async: no more connections than the config allows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_server(aortix.AppConfig { max_connections: 1, ..aortix.AppConfig {} }) { port, _hub => try {
+            let first = dial(port)?
+            defer std.sys.Net.close_quiet(move first)
+            std.sys.Net.send(first, get("/"))?
+            assert read_to(first, "hello")?.ends_with("hello")
+            let second = dial(port)?
+            defer std.sys.Net.close_quiet(move second)
+            // As in `aortix.serve`, it is closed at once.
+            assert ((try read_to(second, "")).ok() ?? "") == ""
+        } }?
+    }
+}

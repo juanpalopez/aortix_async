@@ -1,0 +1,10 @@
+Package {
+    name: "aortix_async_api"
+    version: "0.1.0"
+    entry: "aortix_async_api.main"
+    deps: [
+        Dep { name: "aortix_async", caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+        Dep { name: "aortix", source: .Git { url: "https://github.com/pichxyaponn/aortix.git", tag: "v0.5.1", path: "packages/aortix" }, caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+        Dep { name: "cardio", source: .Git { url: "https://github.com/juanpalopez/cardio.git", tag: "v0.1.0" }, caps: [.Clock, .Net, .Scheduler] }
+    ]
+}

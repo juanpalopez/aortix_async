@@ -1,0 +1,234 @@
+/// Serves aortix apps whose `.host_*` routes may wait, as `async fn`s on Cardio. Each worker runs
+/// thousands of connections, and a request that waits holds up none of the others.
+namespace aortix_async
+
+/// Every task of the server. An app names it only as part of the types of [[serve]].
+pub linear enum Task<H> {
+    /// Accepts connections until it is cancelled.
+    Accept { l: cardio.Listener, w: cardio.Accept }
+    /// Accepts no more for a moment, as there are too many descriptors.
+    Pause { l: cardio.Listener, nap: cardio.Sleep }
+    /// A connection on its way to another worker.
+    Arrive { c: cardio.LooseConn }
+    Talk { x: Http<H> }
+    /// The first task, whose end ends the server.
+    Watch { w: Watch }
+}
+
+/// Looks now and then whether the server has to stop, then lets the requests that run finish.
+linear struct Watch { fd: Option<std.os.Fd>, accepting: Option<cardio.Handle>, nap: cardio.Sleep, until: Option<u64> }
+
+/// How often it looks.
+const LOOK_MS: i64 = 50
+/// How often the task that called [[serve]] looks whether the server ended by itself.
+const SIGNAL_LOOK_NS: u64 = 100_000_000
+
+/// [[aortix.serve]], with `.host_*` routes that may wait. `start` makes the handler for a route's tag, or
+/// gives `.None` for a route that [[aortix.HostHandler]] answers. `step` and `cancel` are the functions that
+/// `cardio-await` writes for the app's `async enum`. Runs until SIGINT or SIGTERM.
+pub fn serve<H: std.Storable + std.Portable + ?Discard>(
+    addr: str,
+    workers: u64,
+    start: (u64, aortix.HostCtx) -> Option<H> from {},
+    step: (move H, mut cardio.Cx<Task<H>, ()>) -> cardio.Step<H, Result<aortix.Res, aortix.HttpError>> from {},
+    cancel: (move H, mut cardio.Cx<Task<H>, ()>) -> (),
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Signals, std.tasks.Tasks, aortix.HostHandler, aortix.AccessLogger, aortix.AppFactory } fails { std.sys.IoError, std.Malformed } {
+    let at = std.sys.SocketAddr.parse(addr)?
+    let config = aortix.AppFactory.build().config
+    let n = std.num.max(workers, 1)
+    // Opened before the workers start: they inherit the blocked signals.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    let options = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: config.backlog, v6_only: .None }
+    let fd = match try std.sys.Net.listen(at, options) {
+        .Ok(fd) => move fd
+        .Err(e) => {
+            quiet(try std.sys.Signals.close(move signals))
+            fail e
+        }
+    }
+    std.sys.Stdio.eprintln("aortix_async listening on $addr ($n workers)")
+    let hub = new_hub(config)
+    let done = try serve_on(move fd, n, hub, .Some(move signals), start, step, cancel)
+    drop_hub(move hub)
+    done?
+}
+
+fn new_hub(config: aortix.AppConfig) -> Hub {
+    Hub {
+        max_connections: config.max_connections
+        shutdown_ns: (if config.shutdown_timeout_sec > 0 { config.shutdown_timeout_sec } else { 5 }).to_u64() * 1_000_000_000
+        open: std.sync.Atomic.new(0)
+        busy: std.sync.Atomic.new(0)
+        stop: std.sync.Atomic.new(false)
+        is_over: std.sync.Atomic.new(false)
+        failure: std.sync.Mutex.new(.None)
+    }
+}
+
+fn drop_hub(move hub: Hub) {
+    let Hub { failure, .. } = move hub
+    let _ = std.sync.Mutex.into_inner(move failure)
+}
+
+/// Serves on a listening socket until something, or one of `signals`, sets `hub.stop`.
+fn serve_on<H: std.Storable + std.Portable + ?Discard>(
+    move fd: std.os.Fd,
+    workers: u64,
+    hub: Hub,
+    move signals: Option<std.sys.SignalWatcher>,
+    start: (u64, aortix.HostCtx) -> Option<H> from {},
+    step: (move H, mut cardio.Cx<Task<H>, ()>) -> cardio.Step<H, Result<aortix.Res, aortix.HttpError>> from {},
+    cancel: (move H, mut cardio.Cx<Task<H>, ()>) -> (),
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.tasks.Tasks, aortix.HostHandler, aortix.AccessLogger, aortix.AppFactory } fails { std.sys.IoError } {
+    let first = Watch { fd: .Some(move fd), accepting: .None, nap: cardio.sleep(std.time.millis(LOOK_MS)), until: .None }
+    let team = cardio.team<Task<H>, ()>(workers, Task<H>.Watch { w: move first })
+    let rates = std.sync.Shared.new_mutex<Vec<Option<aortix.RateLimitTable>>>([])
+    defer std.sync.Shared.release_mutex(move rates)
+    provide { aortix.SharedRateLimitStore(rates) } {
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..team.count() {
+                tasks.push_linear(fork {
+                    let app = aortix.AppFactory.build()
+                    app.compile()
+                    let d = Desk { app: move app, params: [], scratch: aortix.CtxScratch.new(), pulls: Map.new<u64, Pull>(), worker: i, accepted: 0 }
+                    team.work(
+                        i,
+                        { move t, mut cx => step_task(move t, mut cx, mut d, hub, start, step) },
+                        { move t, mut cx => cancel_task(move t, mut cx, cancel) },
+                    )
+                })
+            }
+            if signals is .Some(w) {
+                while !hub.is_over.load(.Acquire) { if (try std.sys.Signals.wait(w, .Some(SIGNAL_LOOK_NS))) is .Ok(.Some(_)) { hub.stop.store(true, .Release) } }
+            }
+            Vec.drain_with(move tasks) { move t => t.join_ok() }
+        }
+    }
+    if move signals is .Some(w) { quiet(try std.sys.Signals.close(move w)) }
+    let ended = try end_team<H>(move team)
+    if hub.failure.with({ mut f => std.mem.replace(mut f, .None) }) is .Some(e) { fail e }
+    ended?
+}
+
+priv fn end_team<H: std.Storable + std.Portable + ?Discard>(move team: cardio.Workers<Task<H>, ()>) needs { std.sys.Poll } fails { std.sys.IoError } {
+    try { team.end()? } catch {
+        // The first task waits for a time, and nothing cancels it.
+        cardio.Cancelled { .. } | cardio.Stuck { .. } => { assert false }
+        _ => ?
+    }
+}
+
+priv fn accepting<H: std.Storable + ?Discard>(move l: cardio.Listener) -> Task<H> {
+    let w = cardio.accept(l)
+    .Accept { l: move l, w: move w }
+}
+
+priv fn step_task<H: std.Storable + std.Portable + ?Discard>(
+    move t: Task<H>,
+    mut cx: cardio.Cx<Task<H>, ()>,
+    mut d: Desk,
+    hub: Hub,
+    start: (u64, aortix.HostCtx) -> Option<H> from {},
+    step: (move H, mut cardio.Cx<Task<H>, ()>) -> cardio.Step<H, Result<aortix.Res, aortix.HttpError>> from {},
+) -> cardio.Step<Task<H>, ()> needs { aortix.HostHandler, aortix.AccessLogger, aortix.RateLimitStore, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = move t
+    loop {
+        match move now {
+            .Accept { l, w } => match try cardio.accept_step(move w, mut cx) {
+                .Ok(.Wait(w)) => return .Wait(.Accept { l: move l, w: move w })
+                .Ok(.Done(c)) => {
+                    if hub.max_connections > 0 && hub.open.load(.Acquire) >= hub.max_connections {
+                        c.close(mut cx)
+                    } else {
+                        let to = cx.next_worker()
+                        if (try c.detach(mut cx)) is .Ok(c) {
+                            let _ = hub.open.fetch_add(1, .AcqRel)
+                            cx.spawn_detached_on(to, Task<H>.Arrive { c: move c })
+                        }
+                    }
+                    now = accepting<H>(move l)
+                }
+                .Err(_) => { now = .Pause { l: move l, nap: cardio.sleep(std.time.millis(5)) } }
+            }
+            .Pause { l, nap } => match move cardio.sleep_step(move nap, mut cx) {
+                .Wait(nap) => return .Wait(.Pause { l: move l, nap: move nap })
+                .Done(_) => { now = accepting<H>(move l) }
+            }
+            .Arrive { c } => match try c.attach(mut cx) {
+                .Ok(c) => { now = .Talk { x: open_http<H>(move c, mut d) } }
+                .Err(_) => {
+                    let _ = hub.open.fetch_sub(1, .AcqRel)
+                    return .Done(())
+                }
+            }
+            .Talk { x } => match move step_http(move x, mut cx, mut d, hub, start, step) {
+                .Wait(x) => return .Wait(.Talk { x: move x })
+                .Done(_) => {
+                    let _ = hub.open.fetch_sub(1, .AcqRel)
+                    return .Done(())
+                }
+            }
+            .Watch { w } => return match move step_watch<H>(move w, mut cx, hub) {
+                .Wait(w) => .Wait(.Watch { w: move w })
+                .Done(_) => .Done(())
+            }
+        }
+    }
+}
+
+priv fn step_watch<H: std.Storable + std.Portable + ?Discard>(move w: Watch, mut cx: cardio.Cx<Task<H>, ()>, hub: Hub) -> cardio.Step<Watch, ()> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Watch { fd, accepting: h, nap, until } = move w
+    let h = move h
+    if move fd is .Some(fd) {
+        match try cardio.listen_on(move fd, mut cx) {
+            .Ok(l) => if std.mem.replace(mut h, .Some(cx.spawn(accepting<H>(move l)))) is .Some(one) { one.cancel(mut cx) }
+            .Err(e) => {
+                hub.failure.with { mut f => f = .Some(e) }
+                hub.stop.store(true, .Release)
+            }
+        }
+    }
+    loop {
+        match move cardio.sleep_step(move nap, mut cx) {
+            .Wait(nap) => return .Wait(Watch { fd: .None, accepting: move h, nap: move nap, until })
+            .Done(_) => ()
+        }
+        if hub.stop.load(.Acquire) {
+            if std.mem.replace(mut h, .None) is .Some(one) { one.cancel(mut cx) }
+            let now = std.sys.Clock.now()
+            let end = until ?? now.saturating_add(hub.shutdown_ns)
+            until = .Some(end)
+            if hub.busy.load(.Acquire) == 0 || now >= end { break }
+        }
+        nap = cardio.sleep(std.time.millis(LOOK_MS))
+    }
+    if move h is .Some(one) { one.cancel(mut cx) }
+    hub.is_over.store(true, .Release)
+    .Done(())
+}
+
+priv fn cancel_task<H: std.Storable + std.Portable + ?Discard>(
+    move t: Task<H>,
+    mut cx: cardio.Cx<Task<H>, ()>,
+    cancel: (move H, mut cardio.Cx<Task<H>, ()>) -> (),
+) needs { std.sys.Net } {
+    match move t {
+        .Accept { l, w } => {
+            cardio.accept_cancel(move w, mut cx)
+            l.close(mut cx)
+        }
+        .Pause { l, nap } => {
+            cardio.sleep_cancel(move nap, mut cx)
+            l.close(mut cx)
+        }
+        .Arrive { c } => c.close()
+        .Talk { x } => cancel_http(move x, mut cx, cancel)
+        .Watch { w } => {
+            let Watch { fd, accepting: h, nap, .. } = move w
+            if move fd is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+            if move h is .Some(one) { one.cancel(mut cx) }
+            cardio.sleep_cancel(move nap, mut cx)
+        }
+    }
+}

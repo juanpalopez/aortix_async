@@ -1,0 +1,397 @@
+/// One connection as a Cardio wait: it reads requests, answers them, and steps the handler of a route
+/// that waits. `H` holds any of the app's async handlers.
+namespace aortix_async
+
+const READ_BYTES: u64 = 32_768
+/// A long response goes out in pieces of this size, so that the timeout is about a client that stands still.
+const WRITE_BYTES: u64 = 65_536
+const LINGER_BYTES: u64 = 1_048_576
+const LINGER_SEC: i64 = 2
+/// Stands for "no limit" where the config turns a timeout off: ten years.
+const NEVER_SEC: i64 = 315_360_000
+
+/// What the workers share.
+struct Hub {
+    max_connections: u64
+    shutdown_ns: u64
+    open: std.sync.Atomic<u64>
+    /// Requests that were read and not answered yet.
+    busy: std.sync.Atomic<u64>
+    stop: std.sync.Atomic<bool>
+    is_over: std.sync.Atomic<bool>
+    /// Why the server could not start to accept.
+    failure: std.sync.Mutex<Option<std.sys.IoError>>
+}
+
+/// What one worker keeps for all its connections.
+struct Desk {
+    app: aortix.App<()>
+    params: Vec<aortix.ParamSpan>
+    scratch: aortix.CtxScratch
+    /// The streams that connections send. Their function can't be kept in a task.
+    pulls: Map<u64, Pull>
+    worker: u64
+    accepted: u64
+}
+
+linear struct Http<H> { c: cardio.Conn, m: Meta, s: Stage<H> }
+
+/// What a connection keeps from one wait to the next.
+struct Meta {
+    id: u64
+    inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much of `out` was sent or is on its way.
+    sent: u64 = 0
+    /// When the request has to be complete, once its first byte is there.
+    head_by: Option<u64> = .None
+    /// The request that a handler is working on.
+    call: Option<aortix.HostCall<()>> = .None
+    keep_alive: bool = true
+    /// Whether [[Desk]] has a stream for this connection.
+    is_streaming: bool = false
+    is_busy: bool = false
+    after: After = After.Next
+}
+
+/// A stream, and how many chunks went out.
+struct Pull { stream: aortix.StreamPull, chunked: bool, sent: u64 }
+
+/// What a connection does once its response is sent. `Linger` reads what the client still sends for a
+/// while: closing at once could lose the response.
+@derive(Copy)
+enum After { Next, Close, Linger }
+
+enum Stage<H> {
+    Read { w: cardio.Timeout<cardio.Read> }
+    Handle { h: H }
+    Write { w: cardio.Timeout<cardio.Write> }
+    /// A stream that has nothing to send yet.
+    Rest { nap: cardio.Sleep }
+    Linger { w: cardio.Timeout<cardio.Read>, left: u64 }
+}
+
+/// Where a connection is after one step.
+enum Moved<H> { Wait { s: Stage<H> }, Next { s: Stage<H> }, Over }
+
+/// For a call that may fail without harm, such as closing.
+fn quiet(r: Result<(), std.sys.IoError>) { let _ = r.is_ok() }
+
+priv fn limit(sec: i64) -> std.time.Duration {
+    std.time.seconds(if sec > 0 { sec } else { NEVER_SEC })
+}
+
+priv fn read_for<H: std.Storable + ?Discard>(c: cardio.Conn, mut m: Meta, d: Desk) -> Stage<H> needs { std.sys.Clock } {
+    let wait = if m.inbox.is_empty() || d.app.config.header_timeout_sec <= 0 {
+        limit(d.app.config.idle_timeout_sec)
+    } else {
+        let now = std.sys.Clock.now()
+        let by = m.head_by ?? now.saturating_add(d.app.config.header_timeout_sec.to_u64() * 1_000_000_000)
+        m.head_by = .Some(by)
+        std.time.nanos(by.saturating_sub(now))
+    }
+    .Read { w: cardio.timeout(wait, cardio.read(c, std.mem.replace(mut m.inbox, std.bytes.Bytes.new()), READ_BYTES)) }
+}
+
+fn open_http<H: std.Storable + ?Discard>(move c: cardio.Conn, mut d: Desk) -> Http<H> needs { std.sys.Clock } {
+    d.accepted += 1
+    let m = Meta { id: (d.worker << 48) | (d.accepted & 0xFFFF_FFFF_FFFF) }
+    let s = read_for<H>(c, mut m, d)
+    Http<H> { c: move c, m, s: move s }
+}
+
+priv fn set_busy(mut m: Meta, hub: Hub, is_busy: bool) {
+    if m.is_busy == is_busy { return }
+    m.is_busy = is_busy
+    if is_busy { let _ = hub.busy.fetch_add(1, .AcqRel) } else { let _ = hub.busy.fetch_sub(1, .AcqRel) }
+}
+
+/// Answers a request that cannot be read, and closes.
+priv fn refuse(mut m: Meta, tpl: aortix.StaticTemplate) {
+    m.out.push_bytes(tpl.close_bytes.view_of())
+    m.inbox.clear()
+    m.after = .Linger
+}
+
+/// Takes over what a response left in the scratch: a stream, or that the connection has to close.
+priv fn settle_response(mut m: Meta, mut d: Desk) needs { aortix.AccessLogger } {
+    if !d.scratch.has_pending_work() { return }
+    if d.scratch.force_close_conn { m.after = .Close }
+    d.scratch.force_close_conn = false
+    // Nobody can have subscribed.
+    d.scratch.pending_publishes.clear()
+    match d.scratch.pending_stream {
+        .None => ()
+        .Some(.Pull { pull, chunked, close_after }) => {
+            if close_after { m.after = .Close }
+            m.is_streaming = true
+            let stream = aortix.StreamPull {
+                ctx: aortix.StreamCtx { step: pull.ctx.step, tag: pull.ctx.tag, seed: pull.ctx.seed.clone() }
+                next: pull.next
+                max_chunks: pull.max_chunks
+            }
+            d.pulls.insert(m.id, Pull { stream, chunked, sent: 0 })
+        }
+        // There is no `SseHub` or `WsHub` here: this is what one without room answers.
+        .Some(.Sse { reject_bytes, .. }) | .Some(.Ws { reject_bytes, .. }) => {
+            m.out.push_bytes(reject_bytes.view_of())
+            m.after = .Close
+            let l = std.mem.replace(mut d.scratch.pending_sse_log, aortix.PendingSseLog {})
+            if l.enabled {
+                aortix.AccessLogger.log(aortix.LogEntry { method: l.method, path: l.path, status: 503, elapsed_ns: std.perf.now_ns().saturating_sub(l.started_ns), request_id: l.request_id })
+            }
+        }
+    }
+    d.scratch.pending_stream = .None
+}
+
+/// Answers the requests in the inbox until one has to wait. Gives the call that a handler has to answer.
+priv fn answer(mut m: Meta, mut d: Desk, hub: Hub) -> Option<aortix.HostCall<()>> needs { aortix.HostHandler, aortix.AccessLogger, aortix.RateLimitStore, std.sys.Fs, std.sys.Clock } {
+    d.app.refresh_date(std.time.wall_ns() / 1_000_000_000)
+    let max_body = d.app.config.max_body_bytes
+    d.scratch.conn_id = m.id
+    let pos = 0
+    let call: Option<aortix.HostCall<()>> = .None
+    while m.after is .Next && !m.is_streaming && m.out.len() < d.app.config.max_write_buf {
+        match aortix.parse_wire_request(m.inbox.view_of(), pos, max_body) {
+            .Ready { req } => {
+                pos = req.next_pos
+                m.head_by = .None
+                m.keep_alive = req.keep_alive && !hub.stop.load(.Acquire)
+                if !aortix.try_write_fast_static(d.app, req, m.inbox.view_of(), mut m.out) {
+                    call = d.app.dispatch_until_host(req, m.inbox.view_of(), mut d.params, mut d.scratch, mut m.out)
+                    if call is .Some { break }
+                    settle_response(mut m, mut d)
+                }
+                if !m.keep_alive && m.after is .Next { m.after = .Close }
+            }
+            .Incomplete => {
+                let (is_body, most) = aortix.incomplete_read_budget(m.inbox.view_of()[pos..], d.app.config.max_read_buf, max_body)
+                if m.inbox.len() - pos >= most {
+                    refuse(mut m, if is_body { d.app.errors.payload_too_large } else { d.app.errors.headers_too_large })
+                    return .None
+                }
+                break
+            }
+            .BadRequest => { refuse(mut m, d.app.errors.bad_request); return .None }
+            .PayloadTooLarge => { refuse(mut m, d.app.errors.payload_too_large); return .None }
+            .HeaderFieldsTooLarge => { refuse(mut m, d.app.errors.headers_too_large); return .None }
+        }
+    }
+    m.inbox.consume(pos)
+    call
+}
+
+/// Writes the response of the request that waited.
+priv fn finish(mut m: Meta, mut d: Desk, move got: Result<aortix.Res, aortix.HttpError>) needs { aortix.AccessLogger, std.sys.Fs, std.sys.Clock } {
+    let .Some(call) = std.mem.replace(mut m.call, .None) else { return }
+    d.app.refresh_date(std.time.wall_ns() / 1_000_000_000)
+    d.scratch.conn_id = m.id
+    d.app.finish_host(call, move got, mut d.scratch, mut m.out)
+    settle_response(mut m, mut d)
+    if !m.keep_alive && m.after is .Next { m.after = .Close }
+}
+
+/// Goes on with the requests in the inbox, until the connection has to wait for something.
+priv fn go_on<H: std.Storable + ?Discard>(
+    c: cardio.Conn,
+    mut m: Meta,
+    mut d: Desk,
+    hub: Hub,
+    start: (u64, aortix.HostCtx) -> Option<H> from {},
+) -> Moved<H> needs { aortix.HostHandler, aortix.AccessLogger, aortix.RateLimitStore, std.sys.Fs, std.sys.Clock } {
+    loop {
+        if m.call is .None { m.call = answer(mut m, mut d, hub) }
+        // Responses that are ready do not wait for a handler.
+        if !m.out.is_empty() || m.is_streaming { return send<H>(c, mut m, mut d, hub) }
+        let (tag, ctx) = match m.call {
+            .Some(call) => (call.tag, call.host_ctx())
+            .None => return send<H>(c, mut m, mut d, hub)
+        }
+        match move start(tag, ctx) {
+            .Some(h) => {
+                set_busy(mut m, hub, true)
+                return .Next { s: .Handle { h: move h } }
+            }
+            .None => {
+                let got = try aortix.HostHandler.handle(tag, ctx)
+                finish(mut m, mut d, move got)
+            }
+        }
+    }
+}
+
+/// Adds the next chunks of the stream to `out`, as [[aortix.serve]] does.
+priv fn fill(mut m: Meta, mut d: Desk) {
+    if !m.is_streaming { return }
+    let .Some(p) = d.pulls.remove(m.id) else { return }
+    let next = p.stream.next
+    let most = p.stream.max_chunks
+    let chunk = std.bytes.Bytes.new()
+    let empty: u64 = 0
+    while m.out.len() < WRITE_BYTES && empty < 8 {
+        chunk.clear()
+        let has_more = next(mut p.stream.ctx, mut chunk)
+        if chunk.is_empty() {
+            empty += 1
+        } else {
+            empty = 0
+            p.sent += 1
+            if p.chunked { aortix.write_chunk_frame(mut m.out, chunk.view_of()) } else { m.out.push_bytes(chunk.view_of()) }
+        }
+        if !has_more {
+            if p.chunked { aortix.write_chunk_terminator(mut m.out) }
+            m.is_streaming = false
+            return
+        }
+        if most > 0 && p.sent >= most {
+            // Closing without the terminator tells the client that the stream was cut.
+            m.after = .Close
+            m.is_streaming = false
+            return
+        }
+    }
+    d.pulls.insert(m.id, p)
+}
+
+/// Sends what is in `out`, or does what comes after it.
+priv fn send<H: std.Storable + ?Discard>(c: cardio.Conn, mut m: Meta, mut d: Desk, hub: Hub) -> Moved<H> needs { std.sys.Clock } {
+    if m.out.is_empty() { fill(mut m, mut d) }
+    if m.out.is_empty() && m.is_streaming {
+        set_busy(mut m, hub, true)
+        return .Next { s: .Rest { nap: cardio.sleep(std.time.millis(1)) } }
+    }
+    if m.out.is_empty() {
+        set_busy(mut m, hub, !m.inbox.is_empty())
+        return match m.after {
+            .Next => if hub.stop.load(.Acquire) && !m.is_busy { .Over } else { .Next { s: read_for<H>(c, mut m, d) } }
+            .Close => .Over
+            .Linger => .Next { s: linger<H>(c, LINGER_BYTES) }
+        }
+    }
+    set_busy(mut m, hub, true)
+    let piece = if m.sent == 0 && m.out.len() <= WRITE_BYTES {
+        std.mem.replace(mut m.out, std.bytes.Bytes.new())
+    } else {
+        let end = std.num.min(m.out.len(), m.sent + WRITE_BYTES)
+        let part = std.bytes.Bytes.with_capacity(end - m.sent)
+        part.push_bytes(m.out.view_of()[m.sent..end])
+        m.sent = end
+        if end == m.out.len() {
+            m.out = std.bytes.Bytes.new()
+            m.sent = 0
+        }
+        part
+    }
+    .Next { s: .Write { w: cardio.timeout(limit(d.app.config.idle_timeout_sec), cardio.write(c, move piece)) } }
+}
+
+priv fn linger<H: std.Storable + ?Discard>(c: cardio.Conn, left: u64) -> Stage<H> {
+    .Linger { w: cardio.timeout(std.time.seconds(LINGER_SEC), cardio.read(c, std.bytes.Bytes.new(), READ_BYTES)), left }
+}
+
+/// Runs a connection until it must wait, or is over.
+fn step_http<H: std.Storable + ?Discard, S: std.Storable + ?Discard, R: std.Storable>(
+    move x: Http<H>,
+    mut cx: cardio.Cx<S, R>,
+    mut d: Desk,
+    hub: Hub,
+    start: (u64, aortix.HostCtx) -> Option<H> from {},
+    step: (move H, mut cardio.Cx<S, R>) -> cardio.Step<H, Result<aortix.Res, aortix.HttpError>> from {},
+) -> cardio.Step<Http<H>, ()> needs { aortix.HostHandler, aortix.AccessLogger, aortix.RateLimitStore, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let Http { c, m, s } = move x
+    let now = move s
+    loop {
+        match move step_stage(move now, c, mut m, mut cx, mut d, hub, start, step) {
+            .Wait { s } => return .Wait(Http<H> { c: move c, m, s: move s })
+            .Next { s } => { now = move s }
+            .Over => {
+                set_busy(mut m, hub, false)
+                if m.is_streaming { let _ = d.pulls.remove(m.id) }
+                c.close(mut cx)
+                return .Done(())
+            }
+        }
+    }
+}
+
+priv fn step_stage<H: std.Storable + ?Discard, S: std.Storable + ?Discard, R: std.Storable>(
+    move s: Stage<H>,
+    c: cardio.Conn,
+    mut m: Meta,
+    mut cx: cardio.Cx<S, R>,
+    mut d: Desk,
+    hub: Hub,
+    start: (u64, aortix.HostCtx) -> Option<H> from {},
+    step: (move H, mut cardio.Cx<S, R>) -> cardio.Step<H, Result<aortix.Res, aortix.HttpError>> from {},
+) -> Moved<H> needs { aortix.HostHandler, aortix.AccessLogger, aortix.RateLimitStore, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    match move s {
+        .Read { w } => {
+            let got: Option<cardio.Step<cardio.Timeout<cardio.Read>, cardio.Got>> = try cardio.timeout_step(move w, mut cx, cardio.read_step<S, R>, cardio.read_cancel<S, R>)
+            match move got {
+                .Some(.Wait(w)) => .Wait { s: .Read { w: move w } }
+                .Some(.Done(got)) => {
+                    m.inbox = got.buf
+                    if got.n == 0 { .Over } else { go_on<H>(c, mut m, mut d, hub, start) }
+                }
+                // The time is up, or the connection broke: then this response goes nowhere.
+                .None => if m.head_by is .Some {
+                    refuse(mut m, d.app.errors.request_timeout)
+                    send<H>(c, mut m, mut d, hub)
+                } else {
+                    .Over
+                }
+            }
+        }
+        .Handle { h } => match move step(move h, mut cx) {
+            .Wait(h) => .Wait { s: .Handle { h: move h } }
+            .Done(got) => {
+                finish(mut m, mut d, move got)
+                go_on<H>(c, mut m, mut d, hub, start)
+            }
+        }
+        .Write { w } => {
+            let sent: Option<cardio.Step<cardio.Timeout<cardio.Write>, std.bytes.Bytes>> = try cardio.timeout_step(move w, mut cx, cardio.write_step<S, R>, cardio.write_cancel<S, R>)
+            match move sent {
+                .Some(.Wait(w)) => .Wait { s: .Write { w: move w } }
+                .Some(.Done(buf)) => {
+                    if m.out.is_empty() {
+                        buf.clear()
+                        m.out = move buf
+                    }
+                    if m.out.is_empty() && !m.is_streaming && m.after is .Next { go_on<H>(c, mut m, mut d, hub, start) } else { send<H>(c, mut m, mut d, hub) }
+                }
+                .None => .Over
+            }
+        }
+        .Rest { nap } => match move cardio.sleep_step(move nap, mut cx) {
+            .Wait(nap) => .Wait { s: .Rest { nap: move nap } }
+            .Done(_) => send<H>(c, mut m, mut d, hub)
+        }
+        .Linger { w, left } => {
+            // Tells the client that nothing more comes.
+            if left == LINGER_BYTES { quiet(try c.shutdown_write(cx)) }
+            let got: Option<cardio.Step<cardio.Timeout<cardio.Read>, cardio.Got>> = try cardio.timeout_step(move w, mut cx, cardio.read_step<S, R>, cardio.read_cancel<S, R>)
+            match move got {
+                .Some(.Wait(w)) => .Wait { s: .Linger { w: move w, left } }
+                .Some(.Done(got)) => if got.n == 0 || got.n >= left { .Over } else { .Next { s: linger<H>(c, left - got.n) } }
+                .None => .Over
+            }
+        }
+    }
+}
+
+fn cancel_http<H: std.Storable + ?Discard, S: std.Storable + ?Discard, R: std.Storable>(
+    move x: Http<H>,
+    mut cx: cardio.Cx<S, R>,
+    cancel: (move H, mut cardio.Cx<S, R>) -> (),
+) needs { std.sys.Net } {
+    let Http { c, s, .. } = move x
+    match move s {
+        .Read { w } | .Linger { w, .. } => cardio.timeout_cancel(move w, mut cx, cardio.read_cancel<S, R>)
+        .Handle { h } => cancel(move h, mut cx)
+        .Write { w } => cardio.timeout_cancel(move w, mut cx, cardio.write_cancel<S, R>)
+        .Rest { nap } => cardio.sleep_cancel(move nap, mut cx)
+    }
+    c.close(mut cx)
+}
