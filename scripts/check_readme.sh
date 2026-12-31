@@ -16,7 +16,7 @@ awk '/^```blood$/ { on = 1; next } /^```$/ { on = 0 } on' "$repo/README.md" > ma
 grep -q 'aortix_async.serve<Handler>' main.ablood
 
 # These two lines are the README's own.
-sed -n 's/^blood pkg add github:\(pichxyaponn.*\|juanpalopez\/cardio.*\)/blood pkg add github:\1/p' "$repo/README.md" > add.sh
+sed -nE 's/^blood pkg add github:(pichxyaponn.*|juanpalopez\/cardio.*)/blood pkg add github:\1/p' "$repo/README.md" > add.sh
 test "$(wc -l < add.sh)" -eq 2
 caps=$all sh -eu add.sh
 rm add.sh
